@@ -25,6 +25,7 @@ import {
     POLL_TRANSIENT_MAX_INTERVAL_MS,
     POLL_WAKE_MIN_INTERVAL_MS,
     REPORT_COALESCE_IDLE_MS,
+    REPORT_CONTRACT,
     REPORT_MAX_IN_FLIGHT,
     SCHEDULE_DELAY_WINDOW,
     SCHEDULE_LATE_START_MS,
@@ -291,6 +292,11 @@ export class AgentRuntime {
         const result = await this.runHandler(monitor);
         // Slot fields let the console drop a duplicate and measure start delay.
         if (monitor.slot_id) result.slot_id = monitor.slot_id;
+        if (monitor.attempt_id) result.attempt_id = monitor.attempt_id;
+        if (monitor.id > 0 && result.is_success && ['http', 'https'].includes(monitor.type)) {
+            delete result.response_headers;
+            delete result.response_body_preview;
+        }
         if (Number.isFinite(monitor.due_at)) result.scheduled_at = monitor.due_at;
         if (Number.isFinite(monitor.startedAt)) result.started_at = monitor.startedAt;
         return result;
@@ -746,7 +752,7 @@ export class AgentRuntime {
         return {
             status: healthy ? 'ok' : 'unhealthy',
             version: this.version,
-            contract_version: 3,
+            contract_version: REPORT_CONTRACT,
             schedule: {
                 pending: this.dueSchedule.size,
                 held_legs: this.scheduledInFlight.size,

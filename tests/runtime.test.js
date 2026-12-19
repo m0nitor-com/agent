@@ -74,6 +74,19 @@ function createRuntime(apiOverrides = {}, configOverrides = {}) {
 }
 
 describe('AgentRuntime', () => {
+    it('preserves lease identity and only trims successful scheduled HTTP diagnostics', async () => {
+        const { runtime } = createRuntime();
+        const details = { response_headers: { server: 'test' }, response_body_preview: 'sample', ssl_info: { days_remaining: 30 } };
+        runtime.runHandler = vi.fn(async monitor => ({ ...details, monitor_id: monitor.id, is_success: monitor.success }));
+        const leg = { id: 1, type: 'https', success: true, attempt_id: 'p-3', slot_id: 's', due_at: 20, startedAt: 21 };
+        const ok = await runtime.executeCheck(leg);
+        expect(ok).toMatchObject({ attempt_id: 'p-3', slot_id: 's', scheduled_at: 20, started_at: 21, ssl_info: details.ssl_info });
+        expect(ok).not.toHaveProperty('response_body_preview');
+        expect(ok).not.toHaveProperty('response_headers');
+        expect(await runtime.executeCheck({ ...leg, success: false })).toMatchObject(details);
+        expect(await runtime.executeCheck({ ...leg, id: -1 })).toMatchObject(details);
+    });
+
     it('does not overlap poll cycles', async () => {
         let release;
         const waiting = new Promise((resolve) => { release = resolve; });

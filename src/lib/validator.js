@@ -46,7 +46,7 @@ export function validateMonitor(raw) {
                 return null;
             }
         } catch {
-            logger.warn({ monitor_id: raw.id, url: raw.url }, '[VALIDATOR] Malformed URL for http monitor');
+            logger.warn({ monitor_id: raw.id }, '[VALIDATOR] Malformed URL for http monitor');
             return null;
         }
     }

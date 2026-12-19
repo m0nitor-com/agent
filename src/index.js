@@ -5,6 +5,7 @@ import { budgets, config, resources } from './lib/config.js';
 import { logger } from './lib/logger.js';
 import ApiClient from './lib/api.js';
 import { ResultQueue } from './lib/result-queue.js';
+import { createRetryStore } from './lib/retry-store.js';
 import { createRegistry } from './lib/registry-factory.js';
 import { configureHttpCheckAgents } from './lib/http-agent-pool.js';
 import { AgentRuntime } from './runtime.js';
@@ -41,7 +42,9 @@ logger.info({
 
 const registry = createRegistry();
 const api = new ApiClient(config.API_URL, config.PROBE_TOKEN, registry.capabilities());
+const persistence = createRetryStore(config.RESULT_QUEUE_DIR, config.RESULT_QUEUE_MAX_BYTES);
 const resultQueue = new ResultQueue(api, {
+    persistence,
     maxEntries: config.RESULT_QUEUE_MAX_ENTRIES,
     maxBytes: config.RESULT_QUEUE_MAX_BYTES,
     maxBatchSize: config.REPORT_BATCH_MAX_SIZE,
@@ -65,7 +68,11 @@ async function terminate(reason, exitCode) {
     try {
         await runtime.shutdown(reason);
     } finally {
-        process.exit(exitCode);
+        try {
+            await persistence?.settled(config.SHUTDOWN_FLUSH_TIMEOUT);
+        } finally {
+            process.exit(exitCode);
+        }
     }
 }
 

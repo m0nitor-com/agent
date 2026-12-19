@@ -11,6 +11,7 @@ import { randomBytes } from 'crypto';
 import {
     ABANDONED_POLL_NAME_MS,
     MAX_ABANDONED_POLL_IDS,
+    REPORT_CONTRACT,
     POLL_REQUEST_RETRIES,
     POLL_REQUEST_TIMEOUT_MS,
 } from './constants.js';
@@ -52,6 +53,7 @@ class ApiClient {
         this.baseUrl = baseUrl.replace(/\/$/, '');
         this.token = token;
         this.version = pkg.version;
+        this.reportContract = 3;
         this.maxRetries = 3;
         this.baseDelay = 1000; // 1 second
 
@@ -105,7 +107,7 @@ class ApiClient {
                 'Accept': 'application/json',
                 'X-Worker-Version': this.version,
                 // 3: runs checks at due_at and reports slot_id/scheduled_at/started_at.
-                'X-Agent-Contract-Version': '3',
+                'X-Agent-Contract-Version': String(REPORT_CONTRACT),
                 'X-Agent-Capabilities': capabilities.slice(0, 32).join(','),
                 'Authorization': `Bearer ${this.token}`,
             },
@@ -114,6 +116,18 @@ class ApiClient {
             maxContentLength: 2 * 1024 * 1024,
             maxBodyLength: 2 * 1024 * 1024,
         });
+    }
+
+    /**
+     * Contract 4 requires attempt_id on every scheduled result. Results from
+     * polls answered before the console confirmed it (or queued across a
+     * restart) carry none, so a batch containing one is sent as contract 3.
+     */
+    contractFor(reports) {
+        if (this.reportContract !== REPORT_CONTRACT) return 3;
+        const complete = reports.every((report) => !(report?.monitor_id > 0) || (report.attempt_id && report.slot_id
+            && Number.isFinite(report.scheduled_at)));
+        return complete ? REPORT_CONTRACT : 3;
     }
 
     /**
@@ -135,7 +149,7 @@ class ApiClient {
 
                 // Don't retry on auth errors or validation errors
                 const status = error.response?.status;
-                if (status === 401 || status === 403 || status === 422) {
+                if (status === 401 || status === 403 || status === 422 || status === 413 || status === 429) {
                     throw error;
                 }
 
@@ -215,6 +229,7 @@ class ApiClient {
                 throw error;
             }
             const data = response.data;
+            this.reportContract = data?.worker?.report_contract === REPORT_CONTRACT ? REPORT_CONTRACT : 3;
             if (data && typeof data === 'object') {
                 Object.defineProperty(data, 'timing', {
                     value: {
@@ -276,9 +291,10 @@ class ApiClient {
      */
     async reportCheck(result, options = {}) {
         return this.withRetry(async () => {
-            const response = Object.keys(options).length > 0
-                ? await this.client.post('/workers/report', result, { signal: options.signal })
-                : await this.client.post('/workers/report', result);
+            const response = await this.client.post('/workers/report', result, {
+                signal: options.signal,
+                headers: { 'X-Request-ID': randomBytes(12).toString('hex'), 'X-Agent-Contract-Version': String(this.contractFor([result])) },
+            });
             return response.data;
         }, 'reportCheck', options);
     }
@@ -288,10 +304,20 @@ class ApiClient {
      */
     async reportBatch(results, options = {}) {
         return this.withRetry(async () => {
-            const response = Object.keys(options).length > 0
-                ? await this.client.post('/workers/report-batch', { reports: results }, { signal: options.signal })
-                : await this.client.post('/workers/report-batch', { reports: results });
-            return response.data;
+            const requestId = randomBytes(12).toString('hex');
+            const started = performance.now();
+            try {
+                const response = await this.client.post('/workers/report-batch', { reports: results }, {
+                    signal: options.signal,
+                    headers: { 'X-Request-ID': requestId, 'X-Agent-Contract-Version': String(this.contractFor(results)) },
+                });
+                return response.data;
+            } catch (error) {
+                error.requestId = requestId;
+                logger.warn({ request_id: requestId, duration_ms: Math.round(performance.now() - started),
+                    count: results.length, status: error.response?.status, code: error.code }, '[API] Report attempt failed');
+                throw error;
+            }
         }, 'reportBatch', options);
     }
 

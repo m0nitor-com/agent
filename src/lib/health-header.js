@@ -15,7 +15,6 @@ const DROP_STEPS = [
             effective: { total: h.governor.effective?.total },
         };
     },
-    (h) => { if (h.result_queue) delete h.result_queue.counters; },
     (h) => { delete h.egress; },
     (h) => { if (h.schedule) delete h.schedule.start_delay_ms; },
     (h) => {
@@ -31,6 +30,7 @@ const DROP_STEPS = [
         delete h.push.subscribe_ms;
     },
     (h) => { delete h.counters; },
+    (h) => { if (h.result_queue) delete h.result_queue.counters; },
     (h) => { delete h.result_queue; },
     (h) => { delete h.governor; },
     (h) => { if (h.schedule) delete h.schedule.clock; },

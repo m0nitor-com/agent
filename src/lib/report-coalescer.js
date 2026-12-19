@@ -100,6 +100,17 @@ export class ReportCoalescer {
         this.settleCallbacks = [];
         this.clearIdleTimer();
 
+        const waiting = this.waitingBatch;
+        if (waiting && waiting.signal === options.signal && waiting.batch.length + batch.length <= this.maxCount
+            && waiting.bytes + batchBytes <= this.maxBytes) {
+            waiting.batch.push(...batch);
+            waiting.bytes += batchBytes;
+            waiting.callbacks.push(...callbacks);
+            return;
+        }
+        if (this.inFlight >= this.maxInFlight) {
+            this.waitingBatch = { batch, bytes: batchBytes, callbacks, signal: options.signal };
+        }
         const work = this.runFlush(batch, batchBytes, options)
             .catch(() => false)
             .finally(() => {
@@ -120,18 +131,18 @@ export class ReportCoalescer {
             return;
         }
         await new Promise((resolve) => this.waiters.push(resolve));
-        this.inFlight++;
     }
 
     releaseSlot() {
-        this.inFlight = Math.max(0, this.inFlight - 1);
         const next = this.waiters.shift();
         if (next) next();
+        else this.inFlight = Math.max(0, this.inFlight - 1);
     }
 
     async runFlush(batch, _batchBytes, options = {}) {
         if (batch.length === 0) return true;
         await this.acquireSlot();
+        if (this.waitingBatch?.batch === batch) this.waitingBatch = null;
         try {
             return await this.resultQueue.submitBatch(batch, {
                 signal: options.signal || this.defaultSignal,

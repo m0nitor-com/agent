@@ -55,6 +55,7 @@ const raw = cleanEnv(process.env, {
     DIAGNOSTIC_CONCURRENCY: num({ default: detectedBudgets.diagnostic, desc: 'Max active diagnostic jobs' }),
     HTTP_MAX_SOCKETS: num({ default: detectedBudgets.httpMaxSockets || DEFAULT_HTTP_MAX_SOCKETS, desc: 'Max sockets per shared HTTP check agent' }),
     HTTP_MAX_FREE_SOCKETS: num({ default: detectedBudgets.httpMaxFreeSockets || DEFAULT_HTTP_MAX_FREE_SOCKETS, desc: 'Max free sockets retained per shared HTTP check agent' }),
+    RESULT_QUEUE_DIR: str({ default: '', desc: 'Optional private directory for retry state, one per probe' }),
     RESULT_QUEUE_MAX_ENTRIES: num({ default: detectedBudgets.queueEntries || RESULT_QUEUE_MAX_SIZE, desc: 'Maximum retry queue entries' }),
     RESULT_QUEUE_MAX_BYTES: num({ default: detectedBudgets.queueBytes || RESULT_QUEUE_MAX_BYTES, desc: 'Maximum serialized bytes retained for report retries' }),
     REPORT_BATCH_MAX_SIZE: num({ default: detectedBudgets.batchSize || MAX_REPORT_BATCH_SIZE, desc: 'Maximum results per report batch' }),

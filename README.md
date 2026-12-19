@@ -217,7 +217,7 @@ are spread across it, so they do not all start in the same second.
 - **Older consoles**: without `due_at` the agent runs checks as soon as they
   arrive, as before.
 
-The agent announces this with `X-Agent-Contract-Version: 3`. Its health
+The agent advertises `X-Agent-Contract-Version: 4` and uses contract 3 for reports until the console confirms support. Contract 4 identifies each result by its position, monitor, slot and poll attempt. Missing acknowledgements are retried. The health
 payload has a `schedule` block: pending and held checks, start delay
 p50/p95/p99 in ms, late starts, skipped slots and the clock offset.
 
@@ -234,7 +234,7 @@ timers only - see `bench/README.md` for honesty notes and optional Docker
 
 ## Deployment / Updates
 
-The agent is designed to be stateless. To update, simply pull the latest Docker image and restart the container.
+The agent is stateless by default. To retain scheduled retries across restarts, optionally set `RESULT_QUEUE_DIR` to an existing absolute private directory (mode 0700, owned by this agent, never shared across probes). Snapshots are bounded by `RESULT_QUEUE_MAX_BYTES`. Only compact results without diagnostic payloads are restored for up to two minutes. Health reports the persistence state. To update, pull the latest Docker image and restart the container.
 
 ```bash
 docker pull ghcr.io/m0nitor-com/agent:latest

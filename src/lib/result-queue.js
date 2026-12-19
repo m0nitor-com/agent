@@ -1,13 +1,21 @@
 import { logger } from './logger.js';
+import { LatencyWindow } from './latency-window.js';
 import {
+    REPORT_CONTRACT,
     MAX_REPORT_BATCH_BYTES,
     MAX_REPORT_BATCH_SIZE,
+    RESULT_QUEUE_BACKOFF_CEILING_MS,
     RESULT_QUEUE_MAX_BYTES,
     RESULT_QUEUE_MAX_RETRIES,
     RESULT_QUEUE_MAX_SIZE,
     RESULT_QUEUE_RETRY_INTERVAL_MS,
     RESULT_QUEUE_RETRY_MAX_INTERVAL_MS,
 } from './constants.js';
+
+const MAX_SPLIT_DEPTH = 8;
+const ENVELOPE_BYTES = serializedBytes({ reports: [] });
+const ACCEPTED = new Set(['ok', 'adhoc_ok', 'duplicate']);
+const REJECTED = new Set(['monitor_not_found', 'location_not_assigned', 'adhoc_not_found', 'invalid_report', 'stale_slot', 'paused']);
 
 function serializedBytes(value) {
     try {
@@ -24,16 +32,15 @@ function safeErrorFields(error) {
     };
 }
 
-function isAbortError(error, signal) {
-    if (signal?.aborted) return true;
-    if (!error) return false;
-    if (error.name === 'AbortError' || error.code === 'ERR_CANCELED') return true;
-    return /abort|cancel/i.test(String(error.message || ''));
-}
-
 export class ResultQueue {
     constructor(apiClient, options = {}) {
         this.api = apiClient;
+        this.apiTiming = new LatencyWindow();
+        this.transactionTiming = new LatencyWindow();
+        this.requestTiming = new LatencyWindow();
+        this.blockedUntil = 0;
+        this.persistence = options.persistence;
+        this.pendingRetry = new Set();
         this.queue = [];
         this.queuedBytes = 0;
         this.retryTimer = null;
@@ -52,6 +59,10 @@ export class ResultQueue {
         this.counters = {
             enqueued: 0,
             delivered: 0,
+            rejected: 0,
+            missing_ack: 0,
+            rate_limited: 0,
+            stale_slots: 0,
             retried: 0,
             dropped_oldest: 0,
             dropped_oversize: 0,
@@ -61,14 +72,29 @@ export class ResultQueue {
         };
         this.lastSuccessfulReportAt = null;
         this.lastReportFailureAt = null;
+        for (const entry of this.persistence?.read() ?? []) {
+            this.restoreEntry({ ...entry, bytes: serializedBytes(entry.result) });
+        }
+        this.scheduleRetry();
     }
 
     async submit(result, options = {}) {
         try {
-            if (Object.keys(options).length > 0) {
-                await this.api.reportCheck(result, options);
-            } else {
-                await this.api.reportCheck(result);
+            const response = Object.keys(options).length > 0
+                ? await this.api.reportCheck(result, options)
+                : await this.api.reportCheck(result);
+            const strict = this.api.reportContract === REPORT_CONTRACT || result.attempt_id != null;
+            const matches = !strict || ((response?.slot_id ?? null) === (result.slot_id ?? null)
+                && (response?.attempt_id ?? null) === (result.attempt_id ?? null));
+            if (matches && REJECTED.has(response?.status)) {
+                this.counters.rejected++;
+                if (response.status === 'stale_slot') this.counters.stale_slots++;
+                return false;
+            }
+            if (!matches || response?.success === false || ((strict || response?.status) && !ACCEPTED.has(response?.status))) {
+                this.counters.missing_ack++;
+                this.enqueue(result);
+                return false;
             }
             this.markDelivered(1);
             return true;
@@ -83,26 +109,97 @@ export class ResultQueue {
 
     async submitBatch(results, options = {}) {
         if (!Array.isArray(results) || results.length === 0) return true;
-
-        let allReported = true;
+        let count = 0;
         for (const chunk of this.toBoundedChunks(results)) {
-            try {
-                if (Object.keys(options).length > 0) {
-                    await this.api.reportBatch(chunk, options);
-                } else {
-                    await this.api.reportBatch(chunk);
-                }
-                this.counters.report_batches++;
-                this.markDelivered(chunk.length);
-            } catch (error) {
-                this.markFailure();
-                logger.warn({ count: chunk.length, ...safeErrorFields(error) },
-                    '[QUEUE] Batch report failed, enqueueing results for retry');
-                for (const result of chunk) this.enqueue(result);
-                allReported = false;
-            }
+            const outcomes = await this.deliver(chunk, options);
+            let buffered = false;
+            outcomes.forEach((state, index) => {
+                if (state === 'retry' && this.enqueue(chunk[index], false)) buffered = true;
+                if (state === 'done') count++;
+            });
+            if (buffered) this.persist();
+            if (count > 0) this.expediteRetry();
         }
-        return allReported;
+        return count === results.length;
+    }
+
+    /**
+     * A delivered report shows the console is reachable again: pull a distant
+     * retry timer in to one base interval. The attempt counter is kept, so a
+     * queue the console keeps refusing still backs off.
+     */
+    expediteRetry() {
+        if (this.queue.length === 0 || this.processingPromise || !this.retryTimer || !this.nextRetryAt) return;
+        const target = Date.now() + Math.max(1, this.blockedUntil - Date.now(), Math.round(this.retryIntervalMs * (0.5 + this.random() * 0.5)));
+        if (this.nextRetryAt.getTime() <= target) return;
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+        this.nextRetryAt = null;
+        const attempt = this.retryAttempt;
+        this.retryAttempt = 0;
+        this.scheduleRetry();
+        this.retryAttempt = attempt;
+    }
+
+    async deliver(chunk, options, depth = 0) {
+        const retry = () => chunk.map(() => 'retry');
+        if (Date.now() < this.blockedUntil || options.signal?.aborted) return retry();
+        const started = performance.now();
+        const strictRequest = this.api.reportContract === REPORT_CONTRACT;
+        let response;
+        try {
+            response = Object.keys(options).length > 0
+                ? await this.api.reportBatch(chunk, options)
+                : await this.api.reportBatch(chunk);
+            this.requestTiming.push(Math.round(performance.now() - started));
+            this.apiTiming.push(response?.timing?.api_ms);
+            this.transactionTiming.push(response?.timing?.transaction_ms);
+            this.counters.report_batches++;
+        } catch (error) {
+            this.markFailure();
+            const status = error.response?.status;
+            logger.warn({ count: chunk.length, ...safeErrorFields(error), request_id: error.requestId },
+                '[QUEUE] Report request failed');
+            if (status === 429) {
+                this.counters.rate_limited++;
+                const value = error.response.headers?.['retry-after'];
+                const ms = Number.isFinite(Number(value)) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+                this.blockedUntil = Math.max(this.blockedUntil, Date.now() + (ms > 0 ? Math.min(ms, this.retryMaxIntervalMs) : this.retryIntervalMs));
+            }
+            if (status !== 413 && status !== 422) return retry();
+            if (chunk.length === 1) {
+                this.counters.rejected++;
+                return ['rejected'];
+            }
+            if (depth >= MAX_SPLIT_DEPTH) return retry();
+            const middle = Math.ceil(chunk.length / 2);
+            const left = await this.deliver(chunk.slice(0, middle), options, depth + 1);
+            const right = await this.deliver(chunk.slice(middle), options, depth + 1);
+            return left.concat(right);
+        }
+        const items = response?.results;
+        const strict = response?.report_contract === REPORT_CONTRACT || strictRequest;
+        return chunk.map((report, index) => {
+            const ack = Array.isArray(items) ? items[index] : null;
+            const matches = ack && ack.monitor_id === report.monitor_id
+                && (ack.index === index || (!strict && ack.index == null))
+                && (!strict || ((ack.slot_id ?? null) === (report.slot_id ?? null)
+                    && (ack.attempt_id ?? null) === (report.attempt_id ?? null)));
+            if (!matches || response?.success === false) {
+                this.counters.missing_ack++;
+                return 'retry';
+            }
+            if (ACCEPTED.has(ack.status)) {
+                this.markDelivered(1);
+                return 'done';
+            }
+            if (REJECTED.has(ack.status)) {
+                this.counters.rejected++;
+                if (ack.status === 'stale_slot') this.counters.stale_slots++;
+                return 'rejected';
+            }
+            return 'retry';
+        });
     }
 
     toBoundedChunks(results) {
@@ -112,7 +209,7 @@ export class ResultQueue {
 
         for (const result of results) {
             const bytes = serializedBytes(result) + 1;
-            if (bytes > this.maxBatchBytes) {
+            if (bytes + ENVELOPE_BYTES > this.maxBatchBytes) {
                 this.counters.dropped_oversize++;
                 logger.warn({ monitor_id: result?.monitor_id, bytes },
                     '[QUEUE] Dropping result that exceeds report byte ceiling');
@@ -130,9 +227,9 @@ export class ResultQueue {
         return chunks;
     }
 
-    enqueue(result) {
+    enqueue(result, persist = true) {
         const bytes = serializedBytes(result);
-        if (!Number.isFinite(bytes) || bytes > this.maxBytes) {
+        if (!Number.isFinite(bytes) || bytes > this.maxBytes || bytes + 1 + ENVELOPE_BYTES > this.maxBatchBytes) {
             this.counters.dropped_oversize++;
             logger.warn({ monitor_id: result?.monitor_id },
                 '[QUEUE] Dropping result that exceeds retry storage byte ceiling');
@@ -148,9 +245,10 @@ export class ResultQueue {
                 '[QUEUE] Retry storage full, dropping oldest result');
         }
 
-        this.queue.push({ result, retries: 0, bytes });
+        this.queue.push({ result, retries: 0, bytes, enqueuedAt: Date.now() });
         this.queuedBytes += bytes;
         this.counters.enqueued++;
+        if (persist) this.persist();
         this.scheduleRetry();
         return true;
     }
@@ -159,9 +257,10 @@ export class ResultQueue {
         if (this.retryTimer || this.queue.length === 0) return;
         const ceiling = Math.min(
             this.retryMaxIntervalMs,
+            RESULT_QUEUE_BACKOFF_CEILING_MS,
             this.retryIntervalMs * (2 ** Math.min(this.retryAttempt, 8)),
         );
-        const delay = Math.max(1, Math.round(ceiling * (0.5 + this.random() * 0.5)));
+        const delay = Math.max(1, this.blockedUntil - Date.now(), Math.round(ceiling * (0.5 + this.random() * 0.5)));
         this.nextRetryAt = new Date(Date.now() + delay);
         this.retryTimer = setTimeout(() => {
             this.retryTimer = null;
@@ -208,68 +307,38 @@ export class ResultQueue {
         }
 
         const signal = passController.signal;
-        const requestOptions = { ...options, signal };
+        const requestOptions = { ...options, signal, retries: 0 };
         const pending = this.queue;
         this.queue = [];
         this.queuedBytes = 0;
         logger.info({ count: pending.length }, '[QUEUE] Retrying queued results');
 
-        const unsettled = new Set(pending);
-        const byRetry = new Map();
-        for (const entry of pending) {
-            const group = byRetry.get(entry.retries) || [];
-            group.push(entry);
-            byRetry.set(entry.retries, group);
-        }
-
+        this.pendingRetry = new Set(pending);
         try {
-            for (const entries of byRetry.values()) {
-                const results = entries.map((entry) => entry.result);
-                for (const chunk of this.toBoundedChunks(results)) {
-                    if (signal.aborted) {
-                        throw signal.reason || new Error('Queue pass aborted');
+            const chunks = this.toBoundedChunks(pending.map(entry => entry.result));
+            let cursor = 0;
+            for (const chunk of chunks) {
+                if (signal.aborted || this.blockedUntil > Date.now()) break;
+                const outcomes = await this.deliver(chunk, requestOptions);
+                for (const state of outcomes) {
+                    const entry = pending[cursor++];
+                    if (state === 'retry') {
+                        if (signal.aborted || this.blockedUntil > Date.now()) continue;
+                        if (++entry.retries < RESULT_QUEUE_MAX_RETRIES) continue;
+                        this.counters.discarded_after_retries++;
+                    } else if (state === 'done') {
+                        this.counters.retried++;
                     }
-                    try {
-                        await this.api.reportBatch(chunk, requestOptions);
-                        this.counters.report_batches++;
-                        this.counters.retried += chunk.length;
-                        this.markDelivered(chunk.length);
-                        const delivered = new Set(chunk);
-                        for (const entry of entries) {
-                            if (delivered.has(entry.result)) unsettled.delete(entry);
-                        }
-                    } catch (error) {
-                        if (isAbortError(error, signal)) {
-                            throw error;
-                        }
-                        this.markFailure();
-                        const chunkResults = new Set(chunk);
-                        for (const entry of entries) {
-                            if (!chunkResults.has(entry.result)) continue;
-                            unsettled.delete(entry);
-                            entry.retries++;
-                            if (entry.retries >= RESULT_QUEUE_MAX_RETRIES) {
-                                this.counters.discarded_after_retries++;
-                                logger.error({
-                                    monitor_id: entry.result.monitor_id,
-                                    retries: entry.retries,
-                                    ...safeErrorFields(error),
-                                }, '[QUEUE] Retry limit reached, discarding result');
-                            } else {
-                                this.restoreEntry(entry);
-                            }
-                        }
-                    }
+                    this.pendingRetry.delete(entry);
                 }
             }
-        } catch (error) {
-            if (!isAbortError(error, signal)) {
-                logger.warn({ ...safeErrorFields(error) }, '[QUEUE] Queue pass failed');
-            }
         } finally {
-            for (const entry of unsettled) {
-                this.restoreEntry(entry);
-            }
+            const unsent = [...this.pendingRetry, ...this.queue];
+            this.pendingRetry.clear();
+            this.queue = [];
+            this.queuedBytes = 0;
+            for (const entry of unsent) this.restoreEntry(entry);
+            this.persist();
             if (options.signal) {
                 options.signal.removeEventListener('abort', forwardAbort);
             }
@@ -279,7 +348,15 @@ export class ResultQueue {
         }
     }
 
+    persist() {
+        if (this.persistence) this.persistence.write([...this.pendingRetry, ...this.queue]);
+    }
+
     restoreEntry(entry) {
+        if (!Number.isFinite(entry.bytes) || entry.bytes + 1 + ENVELOPE_BYTES > this.maxBatchBytes || entry.bytes > this.maxBytes) {
+            this.counters.dropped_oversize++;
+            return;
+        }
         while (this.queue.length >= this.maxEntries || this.queuedBytes + entry.bytes > this.maxBytes) {
             const dropped = this.queue.shift();
             if (!dropped) return;
@@ -303,6 +380,7 @@ export class ResultQueue {
             this.counters.dropped_oldest++;
             dropped++;
         }
+        this.persist();
         return dropped;
     }
 
@@ -377,8 +455,14 @@ export class ResultQueue {
 
     get telemetry() {
         return {
-            size: this.size,
-            bytes: this.bytes,
+            size: this.size + this.pendingRetry.size,
+            persistent: this.persistence?.healthy ?? false,
+            api_p95_ms: this.apiTiming.percentiles().p95,
+            transaction_p95_ms: this.transactionTiming.percentiles().p95,
+            request_p95_ms: this.requestTiming.percentiles().p95,
+            timing_samples: this.apiTiming.values.length,
+            oldest_ms: Math.max(0, Date.now() - (this.pendingRetry.values().next().value?.enqueuedAt ?? this.queue[0]?.enqueuedAt ?? Date.now())),
+            bytes: this.bytes + Array.from(this.pendingRetry).reduce((sum, entry) => sum + entry.bytes, 0),
             processing: this.isProcessing,
             counters: { ...this.counters },
             last_successful_report: this.lastSuccessfulReportAt?.toISOString() || null,

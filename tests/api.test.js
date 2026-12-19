@@ -303,17 +303,44 @@ describe('ApiClient', () => {
             const payload = { monitor_id: 1, is_success: true };
             client.client.post = vi.fn().mockResolvedValue({ data: { ok: true } });
             const result = await client.reportCheck(payload);
-            expect(client.client.post).toHaveBeenCalledWith('/workers/report', payload);
+            expect(client.client.post).toHaveBeenCalledWith('/workers/report', payload, expect.objectContaining({
+                headers: expect.objectContaining({ 'X-Agent-Contract-Version': '3', 'X-Request-ID': expect.any(String) }),
+            }));
             expect(result).toEqual({ ok: true });
         });
     });
 
     describe('reportBatch', () => {
+        it('negotiates the report contract on each poll and falls back on a server rollback', async () => {
+            client.client.get = vi.fn().mockResolvedValueOnce({ data: { worker: { report_contract: 4 } } }).mockResolvedValueOnce({ data: {} });
+            client.client.post = vi.fn().mockResolvedValue({ data: {} });
+            await client.getChecks();
+            await client.reportBatch([{ monitor_id: 1, attempt_id: 'p-1', slot_id: 's', scheduled_at: 1 }]);
+            await client.getChecks();
+            await client.reportBatch([{ monitor_id: 2 }]);
+            const headers = client.client.post.mock.calls.map(call => call[2].headers);
+            expect(headers.map(h => h['X-Agent-Contract-Version'])).toEqual(['4', '3']);
+            expect(headers[0]['X-Request-ID']).not.toBe(headers[1]['X-Request-ID']);
+        });
+
+        it('sends contract 3 when a batch holds a result without lease identity', async () => {
+            client.client.get = vi.fn().mockResolvedValue({ data: { worker: { report_contract: 4 } } });
+            client.client.post = vi.fn().mockResolvedValue({ data: {} });
+            await client.getChecks();
+            const leased = { monitor_id: 1, attempt_id: 'p-1', slot_id: 's', scheduled_at: 1 };
+            await client.reportBatch([leased, { monitor_id: 2, slot_id: 's', scheduled_at: 1 }]);
+            await client.reportBatch([leased, { monitor_id: -5 }]);
+            await client.reportCheck({ monitor_id: 3 });
+            await client.reportCheck(leased);
+            const versions = client.client.post.mock.calls.map(call => call[2].headers['X-Agent-Contract-Version']);
+            expect(versions).toEqual(['3', '4', '3', '4']);
+        });
+
         it('calls POST /workers/report-batch with a reports wrapper', async () => {
             const reports = [{ monitor_id: 1, is_success: true }, { monitor_id: 2, is_success: false }];
             client.client.post = vi.fn().mockResolvedValue({ data: { success: true } });
             const result = await client.reportBatch(reports);
-            expect(client.client.post).toHaveBeenCalledWith('/workers/report-batch', { reports });
+            expect(client.client.post).toHaveBeenCalledWith('/workers/report-batch', { reports }, expect.objectContaining({ headers: expect.objectContaining({ 'X-Request-ID': expect.any(String), 'X-Agent-Contract-Version': '3' }) }));
             expect(result).toEqual({ success: true });
         });
     });

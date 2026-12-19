@@ -45,6 +45,35 @@ describe('ReportCoalescer', () => {
         coalescer.stop();
     });
 
+    it('combines unsent flushes but never mutates the in-flight request', async () => {
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        const submitBatch = vi.fn().mockImplementationOnce(() => gate).mockResolvedValue(true);
+        const coalescer = new ReportCoalescer({ submitBatch }, { maxCount: 5, maxInFlight: 1 });
+        for (const id of [1, 2, 3]) {
+            coalescer.push({ monitor_id: id });
+            coalescer.scheduleFlush();
+        }
+        release(true);
+        await coalescer.flush();
+        expect(submitBatch.mock.calls.map(([items]) => items.length)).toEqual([1, 2]);
+        coalescer.stop();
+    });
+
+    it('hands a released slot directly to the oldest waiter', async () => {
+        const coalescer = new ReportCoalescer({}, { maxInFlight: 1 });
+        await coalescer.acquireSlot();
+        const waiting = coalescer.acquireSlot();
+        coalescer.releaseSlot();
+        const arriving = coalescer.acquireSlot();
+        await waiting;
+        expect(coalescer.telemetry.in_flight).toBe(1);
+        coalescer.releaseSlot();
+        await arriving;
+        coalescer.releaseSlot();
+        expect(coalescer.telemetry.in_flight).toBe(0);
+    });
+
     it('limits concurrent report submissions', async () => {
         let releaseFirst;
         const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
